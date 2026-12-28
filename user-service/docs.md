@@ -68,7 +68,7 @@ irctc-backend/            ← Monorepo root (holds multiple services + shared do
 - **Schema Design Choices (`users` table):**
   - `UUID` (`gen_random_uuid()`) over auto-increment `SERIAL` → safe to expose in URLs/JWTs (no enumeration/count leak) and globally unique across microservices.
   - `TEXT` over `VARCHAR(255)` → identical performance in Postgres; enforce business length limits in validation (e.g. Zod) unless it's a hard DB invariant.
-  - `UNIQUE` on `email` → app-level *"does email exist?"* checks have a race condition under concurrent signups; the DB constraint guarantees uniqueness atomically (`23505`).
+  - `UNIQUE` on `email` → app-level _"does email exist?"_ checks have a race condition under concurrent signups; the DB constraint guarantees uniqueness atomically (`23505`).
   - `CHECK (role IN (...))` over Postgres `ENUM` → simpler and easier to alter in migrations.
   - `TIMESTAMPTZ` over bare `TIMESTAMP` → always store timezone-aware UTC timestamps.
 
@@ -86,6 +86,10 @@ irctc-backend/            ← Monorepo root (holds multiple services + shared do
 - **Why `devDependencies` (`-D`):** Migrations are a CLI step run in dev/CI/CD, not imported by the running Express app. (Only move to `dependencies` if running migrations from a slim prod container built with `--omit=dev`.)
 - **CI/CD Step:** Run migrations in the **Deploy** step (right _before_ rolling out new containers)—**never** in the Build step (build once, promote everywhere; build runners shouldn't hold prod DB credentials).
 - **Backward Compatibility:** During rolling deploys, old code briefly runs against the new schema → use **expand-and-contract** (add new column → deploy → backfill → drop old column in a later deploy).
+- **Why `CREATE DATABASE` does NOT belong in migrations:**
+  1. Chicken-and-egg: `node-pg-migrate` connects _to_ `user_service` before reading any migration file.
+  2. Postgres forbids `CREATE DATABASE` inside a `BEGIN`/`COMMIT` transaction block (and `node-pg-migrate` wraps migrations in transactions).
+  3. Least privilege: infra (`init_dbs.sql` locally, Terraform/IaC in prod) creates the DB and user; app migrations only manage tables/indexes inside it.
 
 ### 4. Microservices & Database Architecture
 
