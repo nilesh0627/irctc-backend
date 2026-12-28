@@ -1,5 +1,5 @@
 import { Redis } from "ioredis";
-import { config } from "../configs/env.js";
+import config from "../configs/env.js";
 import logger from "./logger.js";
 
 const redis = new Redis(config.REDIS_URL!, {

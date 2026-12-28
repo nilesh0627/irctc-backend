@@ -7,6 +7,8 @@ const config = {
   LOG_LEVEL: process.env.LOG_LEVEL || "info",
   ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS?.split(",") || [],
   REDIS_URL: process.env.REDIS_URL,
+  DB_CONNECTION_STR: process.env.DB_CONNECTION_STR,
+  MAX_DB_POOL_SIZE: process.env.MAX_DB_POOL_SIZE || 10,
 };
 
-export { config };
+export default config;
