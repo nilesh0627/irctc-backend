@@ -1,4 +1,4 @@
--- Up Migrations
+-- Up Migration
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     full_name TEXT NOT NULL,
@@ -7,9 +7,9 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT  NOT NULL DEFAULT 'USER' CHECK (role in ('USER', 'ADMIN')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)
+);
 
 
 
--- Down Migrations
+-- Down Migration
 DROP TABLE IF EXISTS users;
