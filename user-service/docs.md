@@ -71,6 +71,9 @@ irctc-backend/            ← Monorepo root (holds multiple services + shared do
   - `UNIQUE` on `email` → app-level _"does email exist?"_ checks have a race condition under concurrent signups; the DB constraint guarantees uniqueness atomically (`23505`).
   - `CHECK (role IN (...))` over Postgres `ENUM` → simpler and easier to alter in migrations.
   - `TIMESTAMPTZ` over bare `TIMESTAMP` → always store timezone-aware UTC timestamps.
+- **Validation Layers (Defense in Depth):**
+  - **Zod (API layer):** Runs first—validates HTTP input shapes/formats (email format, password length, trimming), gives TS types via `z.infer`, returns clean `400` errors before hitting the DB.
+  - **Postgres constraints (DB layer):** Last line of defense—enforces invariants Zod *cannot* (`UNIQUE` under concurrent writes, `FOREIGN KEY`, `NOT NULL`, `CHECK`) even if data enters outside the API.
 
 ### 3. Migrations (`node-pg-migrate`) & CI/CD
 
