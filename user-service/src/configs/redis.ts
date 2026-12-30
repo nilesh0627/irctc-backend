@@ -14,7 +14,7 @@ redis.on("connect", () => {
 });
 
 redis.on("error", (err) => {
-  logger.error("Redis Connection error", { ...err });
+  logger.error("Redis Connection error", { message: err.message });
 });
 
 export default redis;

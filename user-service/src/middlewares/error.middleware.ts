@@ -41,9 +41,9 @@ const errorMiddleware = (
   }
 
   res.status(error.statusCode).json({
-    message: error.message,
+    status: "error",
     type: error.id,
-    statusCode: error.statusCode,
+    message: error.message,
     // cause: error?.cause,
     // stack: error.stack,
   });

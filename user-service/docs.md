@@ -1,181 +1,398 @@
+# IRCTC Backend — `user-service` Handbook
+
+> Single-source reference for **architecture, IRCTC design decisions, progress, and FAANG-level backend concepts** learned while building this project.
+
+## Table of Contents
+
+1. [Progress & Project Structure](#1-progress--project-structure)
+2. [Microservices & Database Architecture](#2-microservices--database-architecture)
+3. [Request Flow & Folder Responsibilities](#3-request-flow--folder-responsibilities)
+4. [PostgreSQL & Raw `pg` Guide](#4-postgresql--raw-pg-guide)
+5. [Migrations (`node-pg-migrate`) & CI/CD](#5-migrations-node-pg-migrate--cicd)
+6. [Docker & Local vs. Cloud Infra](#6-docker--local-vs-cloud-infra)
+7. [Auth & 2-Step OTP Signup Design](#7-auth--2-step-otp-signup-design)
+8. [REST API, Validation (Zod) & Security](#8-rest-api-validation-zod--security)
+9. [Gotchas & Quick Commands](#9-gotchas--quick-commands)
+
+---
+
+## 1. Progress & Project Structure
+
+### Current Status
+
+| Stage | Scope | Status |
+| :--- | :--- | :--- |
+| **Stage 0 — Foundation** | Express 5, TS, Winston logger, `AppError` + error middleware, Docker (`postgres` + `redis`), `pg` pool + startup check, `node-pg-migrate`, `users` table | ✅ Done |
+| **Stage 1 — Identity Core** | `signup/request-otp`, `signup/verify-otp` (JWT + cookie), `login`, `authMiddleware`, `GET /me` | 🚧 In Progress |
+| **Stage 2 — User Features** | `GET/PATCH /users/me`, `saved_passengers` CRUD | ⏳ Planned |
+| **Stage 3 — Auth Hardening** | Refresh token rotation, logout/revocation, Redis rate limiting, password reset | ⏳ Planned |
+| **Stage 4 — Integration** | Kafka events (`user.registered`, `auth.otp_requested`), containerize `user-service`, `api-gateway` | ⏳ Planned |
+
+### Repository Layout
+
 ```text
-irctc-backend/            ← Monorepo root (holds multiple services + shared docker-compose.yml)
+irctc-backend/              ← Monorepo root
 ├── docker/
-│   └── init_dbs.sql      ← Creates logical DBs per service on Postgres first boot
-├── docker-compose.yml    ← Shared local infra (Postgres now; Redis/Kafka later)
-└── user-service/         ← One microservice (identity, auth & user profile only)
-    ├── migrations/       ← Timestamped raw SQL migrations (node-pg-migrate)
+│   └── init_dbs.sql        ← Creates per-service logical DBs on Postgres first boot
+├── docker-compose.yml      ← Shared local infra (Postgres + Redis; Kafka later)
+└── user-service/
+    ├── migrations/         ← Timestamped pure SQL migrations (node-pg-migrate)
     ├── src/
-    │   ├── index.ts      ← 🚀 Entry point (DB startup check + app.listen)
-    │   ├── app.ts        ← ⚙️ Express app config & middlewares
-    │   ├── configs/      ← 🔧 env, logger, redis, db (pg Pool)
-    │   ├── routes/       ← 🛣️ API endpoints
-    │   ├── controllers/  ← 🎯 Request handlers
-    │   ├── services/     ← 🧠 Business logic
-    │   ├── repositories/ ← 💾 SQL / DB access
-    │   ├── schemas/      ← ✅ Input validation
-    │   ├── middlewares/  ← 🔁 Reusable logic
-    │   ├── types/        ← 📘 TypeScript types
-    │   ├── kafka/        ← 📨 Event producer/consumer
-    │   └── utils/        ← 🛠️ Helper functions
-    ├── .env              ← 🔐 Secrets (do NOT commit)
-    ├── tsconfig.json     ← TypeScript config (ESM/nodenext, verbatimModuleSyntax)
-    └── package.json      ← Dependencies & scripts
+    │   ├── index.ts        ← Entry point (DB startup ping + app.listen)
+    │   ├── app.ts          ← Express app, middlewares, route mounting
+    │   ├── configs/        ← env, logger, db (pg Pool), redis
+    │   ├── routes/         ← URL + HTTP method wiring
+    │   ├── schemas/        ← Zod request validation + z.infer TS types
+    │   ├── controllers/    ← HTTP layer (req/res only)
+    │   ├── services/       ← Business logic (OTP, bcrypt, Redis, Kafka)
+    │   ├── repositories/   ← SQL queries only (pg Pool)
+    │   ├── middlewares/    ← reqLogger, errorMiddleware, (future: auth, validate)
+    │   ├── kafka/          ← Event producer/consumer
+    │   └── utils/          ← AppError classes & helpers
+    ├── .env                ← Local secrets (untracked)
+    ├── tsconfig.json       ← ESM (nodenext) + verbatimModuleSyntax
+    └── package.json        ← Scripts & dependencies
 ```
 
 ---
 
-## Learning Notes (Backend & Interview Reference)
+## 2. Microservices & Database Architecture
 
-### 1. Why Raw `pg` for `user-service`?
+### Database-per-Service Pattern
 
-- `user-service` is the first real Postgres service (~2–4 tables), making raw `pg` ideal for learning pools, parameterized SQL, constraints, transactions, and Postgres error codes without ORM magic hiding them.
-- Future larger services (`booking`, `inventory`) can adopt **Drizzle** on top of `pg`, while still using raw SQL for row locking (`FOR UPDATE`) and performance tuning (`EXPLAIN ANALYZE`).
+```mermaid
+flowchart TB
+  Client["Client (Web / Mobile)"] --> GW["API Gateway"]
+  GW --> US["user-service"]
+  GW --> BS["booking-service"]
+  GW --> IS["inventory-service"]
+  GW --> PS["payment-service"]
+  US -. "Kafka events" .-> NS["notification-service"]
+  IS -. "Kafka events" .-> SS["search-service"]
 
-### 2. `pg` (`node-postgres`) Essentials
+  subgraph PG["Single Postgres Instance (Local Docker / Starter RDS)"]
+    DB1[("user_service DB")]
+    DB2[("booking_service DB")]
+    DB3[("inventory_service DB")]
+    DB4[("payment_service DB")]
+  end
 
-- **`Client` vs. `Pool`:**
-  - Opening a Postgres connection runs a TCP/TLS + auth handshake and **forks a dedicated OS process** in Postgres with RAM overhead.
-  - `new Client()` = 1 single connection (fine for one-off scripts, bad for Express APIs).
-  - `new Pool({ max })` = reusable bucket of connections, capped at `max`.
-  - **`pool.query(...)`** borrows a connection, runs **1 auto-committed query**, and **auto-releases** it.
-  - **`pool.connect()`** pins **1 `client`** for **multi-query transactions** (`BEGIN` … `COMMIT` / `ROLLBACK`). Every query inside must use **`client.query(...)`** (never `pool.query(...)`), and **`client.release()` must run in `finally`** to avoid leaking connections and hanging the server.
-- **Lazy Pool & Startup Ping:**
-  - `new Pool(...)` opens **0 connections**—it only creates a JS object in memory.
-  - `connectToDB()` runs `SELECT NOW()` **before** `app.listen(...)` so bad credentials or a stopped DB fail immediately at boot instead of on the first user request.
-  - Call `process.exit(1)` on startup failure so Docker/K8s/PM2 know the service crashed (exit `0` = clean stop).
-- **Pool Timeouts:**
-  - `idleTimeoutMillis`: closes unused idle connections in the pool after N ms to free Postgres RAM/slots.
-  - `connectionTimeoutMillis`: fails if `pg` cannot **acquire** a connection within N ms (DB unreachable or all `max` connections busy). Does **not** cancel an already-running slow SQL query (use Postgres `statement_timeout` for that).
-  - `pool.on("error", ...)`: catches errors on _idle_ pooled connections so Node doesn't crash on an unhandled error event.
-- **Multi-Query Transaction Scenarios:**
-  - Mid-way failure → `ROLLBACK` in `catch`, rethrow, `release()` in `finally`.
-  - Single conditional write (e.g. claim a seat) → atomic `UPDATE ... WHERE status = 'AVAILABLE' RETURNING *` (no explicit `BEGIN`/`COMMIT` needed).
-  - Concurrent double-booking → `SELECT ... FOR UPDATE` inside a transaction.
-  - Optional step failure → `SAVEPOINT sp1` / `ROLLBACK TO SAVEPOINT sp1`.
-  - Deadlock (`40P01`) / serialization failure (`40001`) → retry the transaction a few times; lock rows in a consistent order (`ORDER BY id`) to avoid deadlocks.
-  - External APIs / emails / Kafka → **never call inside a DB transaction** (holds DB locks while waiting).
-- **Query Safety & Conventions:**
-  - Always use parameterized queries (`$1, $2, ...`) — never string interpolation (prevents SQL injection).
-  - Use `RETURNING` on `INSERT`/`UPDATE`/`DELETE` (only select safe columns—never return `password_hash`).
-  - TypeScript generics on `pool.query<Row>(...)` are **compile-time only** (no runtime validation).
-  - Common Postgres error codes: `23505` unique violation (`409`), `23503` FK violation (`400`), `23502` NOT NULL (`400`), `22P02` invalid syntax/UUID (`400`).
-- **What ORMs (Prisma/Drizzle) Still Leave to You:**
-  - Pool sizing (`max`), `pool.on("error")`, using `tx` (not global `db`) inside transactions, graceful shutdown (`pool.end()`), keeping transactions short, and concurrency/locking design.
-- **TS Config Notes in This Repo:**
-  - `"module": "nodenext"` → local imports end in `.js` (e.g. `./env.js`).
-  - `"verbatimModuleSyntax": true` → type-only imports use `type` (e.g. `import { Pool, type PoolClient } from "pg"`).
-- **Schema Design Choices (`users` table):**
-  - `UUID` (`gen_random_uuid()`) over auto-increment `SERIAL` → safe to expose in URLs/JWTs (no enumeration/count leak) and globally unique across microservices.
-  - `TEXT` over `VARCHAR(255)` → identical performance in Postgres; enforce business length limits in validation (e.g. Zod) unless it's a hard DB invariant.
-  - `UNIQUE` on `email` → app-level _"does email exist?"_ checks have a race condition under concurrent signups; the DB constraint guarantees uniqueness atomically (`23505`).
-  - `CHECK (role IN (...))` over Postgres `ENUM` → simpler and easier to alter in migrations.
-  - `TIMESTAMPTZ` over bare `TIMESTAMP` → always store timezone-aware UTC timestamps.
-- **Validation Layers (Defense in Depth):**
-  - **Zod (API layer):** Runs first—validates HTTP input shapes/formats (email format, password length, trimming), gives TS types via `z.infer`, returns clean `400` errors before hitting the DB.
-  - **Postgres constraints (DB layer):** Last line of defense—enforces invariants Zod _cannot_ (`UNIQUE` under concurrent writes, `FOREIGN KEY`, `NOT NULL`, `CHECK`) even if data enters outside the API.
+  US --> DB1
+  BS --> DB2
+  IS --> DB3
+  PS --> DB4
 
-### 3. Migrations (`node-pg-migrate`) & CI/CD
+  subgraph RD["Redis (Namespaced Keys)"]
+    RK["user:* | inventory:*"]
+  end
 
-- **Why `node-pg-migrate` (instead of manual `docker exec` or ad-hoc SQL runs):**
-  - Timestamped `.sql` files (avoids merge collisions like two devs creating `002_*.sql`).
-  - Tracks applied migrations in `pgmigrations`, runs each inside a transaction, uses advisory locks so concurrent startups don't race, and supports `up`/`down` rollbacks.
-  - Still 100% pure SQL (uses `-- Up Migration` / `-- Down Migration` comments).
-- **Scripts in `package.json`:**
-  - `npm run migrate:create <name>` — generates a timestamped `.sql` file in `migrations/`.
-  - `npm run migrate:up` — applies pending migrations.
-  - `npm run migrate:down` — rolls back the latest migration.
-  - `--database-url-var=DB_CONNECTION_STR` passes the **env var name** (not value); `node-pg-migrate` auto-loads `.env` via `dotenv` and reads `process.env.DB_CONNECTION_STR`. _(Note: `package.json` is strict JSON, so `//` comments aren't allowed—keep notes here!)_
-- **Why `devDependencies` (`-D`):** Migrations are a CLI step run in dev/CI/CD, not imported by the running Express app. (Only move to `dependencies` if running migrations from a slim prod container built with `--omit=dev`.)
-- **CI/CD Step:** Run migrations in the **Deploy** step (right _before_ rolling out new containers)—**never** in the Build step (build once, promote everywhere; build runners shouldn't hold prod DB credentials).
-- **Backward Compatibility:** During rolling deploys, old code briefly runs against the new schema → use **expand-and-contract** (never edit an already-applied migration once shared or in Staging/Prod):
-  1. **Expand migration:** `ALTER TABLE` to add new columns **nullable** (`first_name`, `last_name`).
-  2. **Deploy dual-write code:** write both old (`full_name`) and new columns.
-  3. **Backfill** existing rows (in **small batches** on large tables to avoid locks/replication lag/bloat).
-  4. **Deploy read-switch code:** read from new columns only.
-  5. **Contract migration:** validate & add `NOT NULL` (via `CHECK ... NOT VALID` + `VALIDATE CONSTRAINT` on large tables to avoid long locks), then `DROP COLUMN full_name` once nothing uses it.
-  - *Local-only shortcut (unreleased, zero real data):* `npm run migrate:down` → edit migration → `npm run migrate:up` (no need to destroy the whole Postgres container).
-  - *Domain edge case:* single-word names exist—consider allowing `last_name` to be nullable or `''`.
-- **Why `CREATE DATABASE` does NOT belong in migrations:**
-  1. Chicken-and-egg: `node-pg-migrate` connects _to_ `user_service` before reading any migration file.
-  2. Postgres forbids `CREATE DATABASE` inside a `BEGIN`/`COMMIT` transaction block (and `node-pg-migrate` wraps migrations in transactions).
-  3. Least privilege: infra (`init_dbs.sql` locally, Terraform/IaC in prod) creates the DB and user; app migrations only manage tables/indexes inside it.
+  US --> RD
+  IS --> RD
+```
 
-### 4. Microservices & Database Architecture
+> **Golden Rule:** One microservice **never** queries or `JOIN`s another microservice's database directly. Normal SQL `JOIN`s *inside* a service's own DB are fast and encouraged.
 
-- **One RDS/Postgres instance, logical DB per service:**
-  - Local dev uses one `postgres` container with `docker/init_dbs.sql` creating separate DBs (`user_service`, `booking_service`, ...). ORMs (Drizzle/Prisma) create **tables**, never the **database** itself.
-  - In production, startups often start with **1 RDS instance + 1 logical DB + 1 least-privilege DB user per service**. High-scale/compliance-critical services (`booking`, `payment`) later split onto dedicated RDS instances just by migrating the DB and changing `DATABASE_URL`.
-- **Schema:** Use the default **`public`** schema inside each service's own DB (no custom schemas needed when each service already has its own DB).
-- **No cross-service DB queries/JOINs:**
-  - Separate DBs physically block normal cross-DB queries (unlike multiple schemas in 1 DB, which allow cross-schema joins unless restricted via `GRANT`/`REVOKE`).
-  - _Within_ one service's DB, normal SQL `JOIN`s are good and fast.
-  - _Across_ services, use:
-    1. **ID + JWT claims** (`user_id` stored as plain UUID, no cross-DB FK)
-    2. **Sync API call (REST/gRPC)** for live authoritative data (e.g. `booking` → `inventory` to hold a seat)
-    3. **Snapshots at write time** for historical records (e.g. booked fare & passenger name on a PNR)
-    4. **Kafka events + small local read copy** for async/read-heavy flows (e.g. `notification`, `search`)
-    5. **API Gateway / BFF composition** for UI screens combining multiple services
-- **Service Order (Working → Secure → Connected → Scalable):**
-  - Stage 0: Foundation (Express, logger, error middleware, Postgres) → Stage 1: Identity Core (`register` → `login` → `authMiddleware` → `/me`) → Stage 2: Profile / Saved Passengers → Stage 3: Auth Hardening (refresh tokens, logout, Redis rate limit, OTP/reset) → Stage 4: Kafka events & gateway integration.
+### DB Isolation Options
 
-### 5. Docker & Local Dev Notes
+| Option | Isolation | Best Use Case | Verdict |
+| :--- | :--- | :--- | :--- |
+| **1 DB, 1 shared schema** | None | Modular monoliths | Bad with microservices (creates distributed monolith) |
+| **1 DB, schema-per-service** | Logical only (cross-schema `JOIN` works unless `REVOKE`d) | Small teams with strict DB roles | Easy to accidentally leak coupling |
+| **1 Instance, DB-per-service** | Physical (connection locked to 1 DB; no cross-DB `JOIN`) | Microservices & IRCTC learning | **Our pick** (easy to split hot DBs to dedicated RDS later) |
 
-- **`volumes:` syntax (`source:destination`, no spaces after `:`):**
-  - `postgres_data:/var/lib/postgresql/data` → **named volume** (data persists across restarts; `docker compose down` keeps it, `down -v` wipes it).
-  - `./docker/init_dbs.sql:/docker-entrypoint-initdb.d/init_dbs.sql:ro` → **bind mount** into Postgres's hardcoded first-boot folder (runs **only** when volume is empty; `:ro` = read-only).
-- **`healthcheck`:** `test: ["CMD-SHELL", "pg_isready -U nilesh0627 -d postgres"]` verifies Postgres accepts connections before dependent containers start (`depends_on: condition: service_healthy`).
-- **Hostnames (`localhost` vs `postgres`):**
-  - Running on Mac (`npm run dev`, Database Client, `psql`) → `localhost:5432`.
-  - Running inside Docker Compose → `postgres:5432` (the Compose service name).
-- **`DATABASE_URL` password gotcha:** Avoid raw `@` in passwords inside URLs (or URL-encode `@` as `%40`).
-- **Local Dev Loop:** Run infra (Postgres, later Redis/Kafka) in Docker Compose and the service you're actively coding via `npm run dev` (zero rebuilds when adding packages; containerize each service once its core flow works).
-- **Cloud DBs (Neon / RDS):** Same `pg` + `DATABASE_URL` code—only swap the env var (and SSL config) on deploy. Use Docker locally and Neon/RDS for deployment.
-- **Local vs. Cloud Managed Services (exact mapping — zero code change, just swap URL env vars):**
-  - **Postgres:** Docker locally → **AWS RDS / Aurora** | **GCP Cloud SQL** | **Azure Database for PostgreSQL** | **Neon / Supabase** (side projects).
-  - **Redis:** Docker locally → **AWS ElastiCache** (Redis OSS / Valkey) | **GCP Memorystore** | **Azure Managed Redis** | **Upstash / Redis Cloud** (side projects).
-  - **Prod Redis details:** Uses `rediss://` (TLS) + auth password/token inside a private VPC; prefix keys by service (e.g. `user:signup:otp:<email>`, `inventory:seat_hold:<id>`) to avoid collisions when sharing a cluster.
-- **How Real Teams Populate Local Data (Onboarding):**
-  1. **Migrations + Seed scripts** *(default)*: `migrate:up` creates empty tables; `seed.ts` (Faker/SQL, idempotent with `ON CONFLICT DO NOTHING`) populates fake realistic data—fast, git-committed, zero PII risk.
-  2. **Anonymized/subsetted dumps:** **Never** copy raw prod PII onto dev laptops (GDPR/DPDP/security risk). Pipelines scrub/mask emails, phones, and secrets (and optionally subset rows) before loading Staging or local snapshots.
-  3. **Cloud dev/staging sandboxes:** At large/FAANG scale, devs never clone terabytes or 50+ services locally—only run the service being edited with synthetic test data.
-  4. **Redis:** Never copied from prod—starts empty locally and fills naturally as APIs run.
-- **Git hygiene:** `node_modules/.package-lock.json` is an internal npm file (normal on disk, should never be committed). Previously committed `node_modules/` or `.env` stay tracked until `git rm -r --cached ...`.
-- **macOS Docker:** Containers need a Linux kernel, so macOS runs them via a hidden Linux VM (**OrbStack** or **Docker Desktop**—identical `docker`/`docker compose` commands).
+*(Caveat: Postgres technically has `postgres_fdw`/`dblink` to bridge DBs, but it is off by default and never used to bypass microservice boundaries. In prod, also give each service its own least-privilege DB user.)*
 
-### 6. Auth & OTP Signup Notes
+### How Services Share Data Across Boundaries
 
-- **`confirm_password`:** UI-only typo check — never part of the API payload or DB schema.
-- **Password Hashing (`bcrypt` vs `argon2id`):**
-  - Chosen here: **`bcrypt`** (cost factor `10–12`, battle-tested, embeds a random per-password salt in the hash string).
-  - **72-byte gotcha:** `bcrypt` silently ignores everything after 72 bytes → always enforce a max length (e.g. `.max(72)`) in Zod.
-  - **Interview note:** OWASP now ranks **`argon2id`** first (memory-hard against GPU/ASIC cracking), with `bcrypt` still widely accepted as a proven industry standard.
-  - `bcrypt` is a native C++ addon, so in Docker it must be installed inside the Linux image (never mounted from macOS `node_modules`).
-- **OTP Signup Flow — Our Approach vs. Production/FAANG Standards:**
-  - **Is pending signup in Redis valid in prod?** Yes—standard for verify-first apps (IRCTC, fintech, banking). Keeps `users` clean and auto-expires abandoned signups via TTL. *(Alternative used by low-friction SaaS apps: insert user immediately with `email_verified = false` and verify asynchronously.)*
-  - **API naming:** `POST /api/v1/auth/signup/request-otp` → `POST /api/v1/auth/signup/verify-otp`.
-  - **Never store plaintext in Redis:** Hash password (`bcrypt`) and OTP (`sha256`, compared with `crypto.timingSafeEqual`) in Step 1; generate OTP with `crypto.randomInt(100000, 1000000)` (never `Math.random()`).
-  - **Atomic brute-force defense:** `GET → modify → SET` on a JSON blob has a race condition under parallel guesses! Production uses a separate Redis key with atomic **`INCR`** for `attempts` (and a Lua script for atomic verify-and-delete).
-  - **Multi-layer abuse protection:** 60s resend cooldown + hourly cap per email + per-IP limit + CAPTCHA in prod to stop SMS/email pumping.
-  - **User enumeration trade-off:** `409` on existing email leaks who's registered (better UX, fine for v1); high-security apps return generic `200` and privately email *"account already exists"*.
-  - **Email normalization:** `email.trim().toLowerCase()` in app + unique index on `LOWER(email)` (or `citext`) in Postgres.
-  - **Async delivery:** Emit an event (Kafka / SQS / outbox) to `notification-service` with retries & provider fallback—never block HTTP on SMTP/SMS (in v1 dev, log via Winston; **never** log plaintext OTP/password in prod).
-  - **Redis volatility:** Losing an in-flight signup if Redis restarts is acceptable—user simply resends OTP.
-  - **JWT delivery:** Web → `httpOnly; Secure; SameSite=Lax` cookie (protects against XSS); mobile → JSON body stored in OS keychain.
-  - **Never hash passwords in the browser (UI):** Send the raw password in a `POST` JSON body over **HTTPS (TLS)** and hash only on the backend (`bcrypt`/`argon2id`). Client-side hashing makes the hash *itself* the password (**pass-the-hash** vulnerability) and prevents upgrading hashing cost/algorithms server-side. Never log `req.body` or put passwords in URL query params.
-  - **Checking duplicate email (1-step vs. 2-step OTP signup):**
-    - **Zod never hits the DB** — it only validates shape/format in memory.
-    - **1-step signup (direct `INSERT`):** Production often skips the pre-check `SELECT` and relies directly on Postgres `UNIQUE` (catch `23505` → `409`) — 1 round-trip instead of 2, zero race window.
-    - **2-step OTP signup (our flow):** You need **both** — `SELECT 1` in Step 1 (`request-otp`) avoids wasting `bcrypt` CPU, SMS/email cost, and terrible UX (making a user enter an OTP only to fail at the end); Postgres `UNIQUE` (`23505`) in Step 2 (`verify-otp`) catches concurrent race conditions & double-submits.
+| Pattern | When to Use | IRCTC Example |
+| :--- | :--- | :--- |
+| **ID + JWT Claims** | Just need *who* made the request | `bookings.user_id` is a plain UUID (no cross-DB FK); gateway verifies JWT |
+| **Sync API (REST / gRPC)** | Need live, authoritative truth *right now* | `booking-service` calls `inventory-service` to hold a seat |
+| **Snapshot at Write Time** | Historical records that must never drift | Copy passenger `name`, `age`, `fare` into `booking_passengers` |
+| **Kafka Event + Local Copy** | Async / read-heavy; slight delay is fine | `user.updated` → `notification-service` stores `{ user_id, email }` |
+| **API Composition (Gateway/BFF)** | UI page combining multiple services | Gateway calls `booking` + `inventory` in parallel |
 
-### 7. REST API Path & Versioning Conventions
-- **`/api`:** Separates API routes from frontend pages, static assets, docs, and infra probes (`/health`, `/metrics`)—makes reverse-proxy / API Gateway routing trivial (`/api/*`).
-- **`/v1` (API versioning):** Protects existing clients (especially mobile apps or third-party integrators that don't update instantly) from **breaking changes**.
-  - **Breaking change** (rename/remove a field, change response shape/types) → launch `/api/v2/...` while keeping `/api/v1/...` alive until old clients migrate.
-  - **Non-breaking change** (adding a new optional field or new endpoint) → stays in `v1`.
-  - **Alternatives (interview):** URL path (`/v1/` — most common & easiest to cache/route), Header versioning (Stripe/GitHub-style), or Query param (`?v=2`).
-- **Route grouping inside `user-service`:**
-  - `/api/v1/auth/*` → signup, login, logout, refresh, password reset
-  - `/api/v1/users/*` → profile (`/me`), saved passengers
-  - `/internal/*` → private service-to-service endpoints (blocked at `api-gateway`)
-  - `/health` → stays unversioned at root for K8s/Docker/load-balancer probes
+### Build Order (Vertical Slices)
+
+> **Working → Secure → Connected → Scalable** — always build in dependency order instead of building all infra upfront.
+
+```mermaid
+flowchart LR
+  S0["Stage 0: Foundation (Express, DB, Errors)"] --> S1["Stage 1: Identity Core (OTP Signup, Login, /me)"]
+  S1 --> S2["Stage 2: User Features (Profile, Passengers)"]
+  S2 --> S3["Stage 3: Hardening (Refresh, Rate Limit, Reset)"]
+  S3 --> S4["Stage 4: Integration (Kafka, Gateway, Docker)"]
+```
+
+---
+
+## 3. Request Flow & Folder Responsibilities
+
+```mermaid
+flowchart LR
+  Req["HTTP Request"] --> Route["routes/"]
+  Route --> MW["middlewares/"]
+  MW --> Schema["schemas/ (Zod)"]
+  Schema --> Ctrl["controllers/"]
+  Ctrl --> Svc["services/"]
+  Svc --> Repo["repositories/"]
+  Repo --> DB[("PostgreSQL")]
+  Svc --> Redis[("Redis")]
+  Svc -. "Stage 4" .-> Kafka["kafka/"]
+```
+
+| Folder | Responsibility | Must NOT Contain |
+| :--- | :--- | :--- |
+| **`configs/`** | Env config, Winston logger, `pg` Pool, Redis client | Business logic, route handlers |
+| **`routes/`** | Maps relative path + HTTP method → middleware → controller *(mount `/api/v1/...` once in `app.ts`)* | SQL, validation rules, business logic |
+| **`middlewares/`** | Cross-cutting Express hooks (`reqLogger`, `errorMiddleware`, `authMiddleware`) | Feature SQL or business rules |
+| **`schemas/`** | Zod API input schemas (`req.body`/`params`/`query`) + `z.infer` TS types | DB queries, `req`/`res`, business rules |
+| **`controllers/`** | HTTP layer: read validated input, call service, set status/cookies, return JSON *(Express 5 auto-catches rejected `async` errors)* | SQL, `bcrypt`, OTP/JWT logic |
+| **`services/`** | Business logic: rules, OTP, `bcrypt`, Redis, Kafka, calls repos, throws `AppError` | Express `req`/`res`, raw SQL |
+| **`repositories/`** | Pure SQL via `pg` `pool.query`; returns typed rows or `null`; maps DB errors (`23505` → `ConflictError`) | HTTP `req`/`res`, `bcrypt`, JWT, OTP |
+| **`kafka/`** | Event producer/consumer handlers | Express `req`/`res` |
+| **`utils/`** | Shared helpers & `AppError` subclasses | Feature business logic |
+| **`migrations/`** | Timestamped pure SQL schema changes (`node-pg-migrate`) | App runtime code |
+
+> **ORM vs. Raw `pg` Decision:** `user-service` uses **raw `pg`** to master pools, SQL DDL, constraints, error codes, and transactions first (~2–4 tables). Larger services later (`booking`, `inventory`) can layer **Drizzle** on top of `pg` while keeping raw SQL for `FOR UPDATE` locking and `EXPLAIN ANALYZE`.
+
+---
+
+## 4. PostgreSQL & Raw `pg` Guide
+
+### `Client` vs. `Pool` & Connection Lifecycle
+
+```mermaid
+flowchart TD
+  Start["new Pool({ max: 10 }) — 0 open connections (lazy)"] --> Ping["Startup: connectToDB() runs SELECT NOW()"]
+  Ping --> Check{"DB reachable?"}
+  Check -- No --> Exit["Log error + process.exit(1)"]
+  Check -- Yes --> Listen["app.listen(PORT)"]
+  Listen --> Req{"Request type?"}
+  Req -- "Single query" --> PQ["pool.query() — borrow, run 1 query, auto-release"]
+  Req -- "Multi-query transaction" --> PC["pool.connect() — pin 1 client"]
+  PC --> Txn["BEGIN -> client.query(...) -> COMMIT / ROLLBACK"]
+  Txn --> Rel["finally: client.release() back to pool"]
+```
+
+| Concept | Key Detail |
+| :--- | :--- |
+| **Why `Pool`?** | Each Postgres connection runs a TCP/TLS + auth handshake and **forks a dedicated OS process** with RAM overhead. `Pool` reuses connections and caps concurrency with `max`. |
+| **Why `connectToDB()`?** | `new Pool(...)` is lazy (0 connections at init). Running `SELECT NOW()` before `app.listen()` catches bad creds/dead DB immediately at boot. |
+| **Why `process.exit(1)`?** | Tells Docker/K8s/PM2 the app crashed (`0` = clean exit). |
+| **`idleTimeoutMillis`** | Closes unused *idle* connections after N ms to free Postgres RAM/slots. |
+| **`connectionTimeoutMillis`** | Fails if `pg` cannot *acquire* a connection within N ms (DB down or pool full). Does **not** stop an already-running slow SQL query (use Postgres `statement_timeout`). |
+| **`pool.on("error")`** | Handles errors on *idle* pooled connections so Node doesn't crash on an unhandled event. |
+| **Always `client.release()`** | Only for `pool.connect()`; put it in `finally` or your pool leaks and hangs all future requests. |
+| **What ORMs still leave to you** | Pool sizing (`max`), `pool.on("error")`, using `tx` (not global `db`) inside txns, graceful `pool.end()`, keeping txns short, and locking strategy. |
+
+### Transaction Scenarios
+
+| Scenario | How to Handle |
+| :--- | :--- |
+| **Mid-way query/JS failure** | `ROLLBACK` in `catch`, rethrow to `errorMiddleware`, `client.release()` in `finally` |
+| **Single conditional write** | Skip `BEGIN`/`COMMIT` — use atomic `UPDATE seats SET status='BOOKED' WHERE id=$1 AND status='AVAILABLE' RETURNING *` |
+| **Race condition (double-booking)** | `SELECT ... FROM seats WHERE id=$1 FOR UPDATE` inside a transaction |
+| **Optional step fails** | `SAVEPOINT sp1` → `ROLLBACK TO SAVEPOINT sp1` → keep going and `COMMIT` |
+| **Deadlock (`40P01`) / Serialization (`40001`)** | Retry whole transaction 2–3× with short backoff; lock rows in consistent order (`ORDER BY id`) |
+| **External API / email / Kafka** | **Never** call inside a DB transaction (holds locks while waiting) |
+| **Consistent multi-`SELECT` read** | `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` |
+
+### Query Safety & `users` Table Design
+
+- Always use parameterized queries (`$1, $2, ...`) — **never** string interpolation (prevents SQL injection).
+- Use `RETURNING` on writes and explicitly list safe columns (never return `password_hash`).
+- TS generics on `pool.query<Row>(...)` are **compile-time only** (no runtime check).
+
+#### `pg` `QueryResult` Shape (`const res = await pool.query(...)`)
+
+| Field | Type | What It Contains |
+| :--- | :--- | :--- |
+| **`res.command`** | `string` | `"SELECT"` \| `"INSERT"` \| `"UPDATE"` \| `"DELETE"` |
+| **`res.rowCount`** | `number \| null` | Number of rows returned or affected |
+| **`res.rows`** | `T[]` | **Always an array** (even for 0 or 1 row) — use `res.rows[0] ?? null` for single-row lookups |
+| **`res.fields`** | `FieldDef[]` | Column metadata (`name`, `dataTypeID`, etc.) |
+
+| Code | Meaning | Typical HTTP Error |
+| :--- | :--- | :--- |
+| `23505` | Unique violation (e.g. duplicate email) | `409 ConflictError` |
+| `23503` | Foreign key violation | `400 BadRequestError` |
+| `23502` | `NOT NULL` violation | `400 BadRequestError` |
+| `22P02` | Invalid syntax (e.g. bad UUID) | `400 BadRequestError` |
+
+| `users` Column Choice | Why |
+| :--- | :--- |
+| `UUID DEFAULT gen_random_uuid()` | Safe to expose in JWTs/URLs (no ID enumeration); unique across microservices |
+| `first_name TEXT NOT NULL`, `last_name TEXT` | Lossless to combine; nullable `last_name` supports single-word Indian names |
+| `TEXT` over `VARCHAR(255)` | Identical perf in Postgres; enforce business length limits in Zod |
+| `email TEXT NOT NULL UNIQUE` | Atomic DB-level uniqueness under concurrent signups (`23505`) |
+| `CHECK (role IN ('USER','ADMIN'))` | Simpler to alter later than Postgres `ENUM` |
+| `TIMESTAMPTZ` | Always store timezone-aware UTC timestamps |
+
+---
+
+## 5. Migrations (`node-pg-migrate`) & CI/CD
+
+### Why `node-pg-migrate`?
+
+| Option | Tracking | Rollback | Concurrency Lock | Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| Manual `psql` / `docker exec` | None | None | None | Only for 1-off experiments |
+| Custom `migrate.ts` script | Manual table | Hand-rolled | Hand-rolled | Good to learn internals, fragile in prod |
+| **`node-pg-migrate`** | `pgmigrations` | `-- Down Migration` | Advisory lock | **Our pick** (pure SQL, team-safe) |
+| ORM (`drizzle-kit` / Prisma) | Built-in | Varies | Built-in | Good for future ORM-based services |
+
+- **Why `-D` (`devDependencies`):** Migrations are a CLI deploy step, not imported by the running Express server.
+- **Why `CREATE DATABASE` does NOT belong in migrations:** (1) `node-pg-migrate` connects *to* `user_service` first, (2) Postgres forbids `CREATE DATABASE` inside a transaction block, (3) least privilege — infra creates DB/user, migrations only touch tables/indexes.
+- **`--database-url-var=DB_CONNECTION_STR`:** Passes the env var *name* (not value); `node-pg-migrate` auto-loads `.env` via `dotenv`. *(No comments allowed inside `package.json`.)*
+- **Schema folder:** Use the default **`public`** schema inside each service's own DB.
+
+### CI/CD Order & Zero-Downtime Expand-and-Contract
+
+```mermaid
+flowchart LR
+  T["1. Lint & Test (no prod DB)"] --> B["2. Build Docker Image ONCE (no prod secrets)"]
+  B --> DS["3. Deploy Staging: migrate:up -> rollout"]
+  DS --> DP["4. Deploy Prod: migrate:up -> rollout"]
+```
+
+Never edit an already-shared/applied migration. When renaming/splitting a column (e.g. `full_name` → `first_name`, `last_name`) on live RDS data:
+
+```mermaid
+flowchart LR
+  E["1. Expand: ADD nullable cols"] --> DW["2. Deploy v1: dual-write old + new"]
+  DW --> BF["3. Backfill in small batches"]
+  BF --> SR["4. Deploy v2: read new cols only"]
+  SR --> C["5. Contract: NOT NULL (NOT VALID + VALIDATE) + DROP old col"]
+```
+
+*(Local-only shortcut before any shared release: `npm run migrate:down` → edit SQL → `npm run migrate:up`.)*
+
+---
+
+## 6. Docker & Local vs. Cloud Infra
+
+### Compose Mapping Reference
+
+| Layer | Local (Docker Compose) | AWS | GCP | Azure | Free Side-Project |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **PostgreSQL** | `postgres:17-alpine` | RDS / Aurora | Cloud SQL | Azure DB for PostgreSQL | Neon / Supabase |
+| **Redis** | `redis:7-alpine` | ElastiCache (Redis/Valkey) | Memorystore | Azure Managed Redis | Upstash / Redis Cloud |
+
+### Key Docker Rules
+
+| Rule | Detail |
+| :--- | :--- |
+| **`volumes:` (`source:dest`, no space after `:`)** | `postgres_data:/var/lib/postgresql/data` = **named volume** (persists; `down` keeps, `down -v` wipes). `./docker/init_dbs.sql:/docker-entrypoint-initdb.d/init_dbs.sql:ro` = **bind mount** (runs **once** on empty volume; folder path is hardcoded in Postgres image). |
+| **`healthcheck`** | `["CMD-SHELL", "pg_isready -U nilesh0627 -d postgres"]` ensures Postgres accepts queries before dependent services boot (`depends_on: condition: service_healthy`). |
+| **Hostname** | On Mac (`npm run dev`, DB GUI, `psql`) → **`localhost:5432`**. Inside Compose → **`postgres:5432`** (service name). |
+| **Prod URLs** | Swap `DB_CONNECTION_STR` / `REDIS_URL` (`rediss://` TLS + auth in private VPC). Prefix Redis keys by service (`user:*`). |
+| **Dev loop** | Infra in Docker Compose + active service via `npm run dev` (zero rebuilds when installing packages). Containerize a service once its core slice works. |
+| **macOS Docker** | Containers need a Linux kernel → **OrbStack** or Docker Desktop runs a lightweight Linux VM behind the scenes (identical CLI). |
+| **Onboarding data** | Never copy raw prod PII to laptops. Use **migrations + idempotent `seed.ts`** (`ON CONFLICT DO NOTHING`) or **anonymized/filtered `pg_dump -Fc` + `pg_restore`**. Redis always starts empty locally. |
+
+---
+
+## 7. Auth & 2-Step OTP Signup Design
+
+```mermaid
+sequenceDiagram
+  participant C as Client (UI / Mobile)
+  participant A as user-service API
+  participant R as Redis (TTL)
+  participant DB as PostgreSQL
+  participant N as Logger (Stage 4: Kafka)
+
+  C->>A: POST /api/v1/auth/signup/request-otp (first_name, last_name?, email, password)
+  A->>A: Zod validate + normalize email
+  A->>R: Check cooldown (user:signup:cooldown:email)
+  A->>DB: SELECT id FROM users WHERE email = $1
+  DB-->>A: Not found (409 if exists)
+  A->>A: crypto.randomInt OTP + bcrypt(password) + sha256(otp)
+  A->>R: Store pending signup (EX 300) + attempts=0 + cooldown (EX 60)
+  A->>N: Send/log OTP (never return in HTTP response)
+  A-->>C: 200 OK ("OTP sent")
+
+  C->>A: POST /api/v1/auth/signup/verify-otp (email, otp)
+  A->>A: Zod validate + normalize email
+  A->>R: Fetch pending record + atomic INCR attempts (max 5)
+  A->>A: crypto.timingSafeEqual(sha256(otp), storedOtpHash)
+  A->>DB: INSERT INTO users ... RETURNING safe fields (catch 23505 -> 409)
+  A->>R: DELETE OTP & attempts keys (single-use)
+  A-->>C: 201 Created + JWT (httpOnly cookie for web)
+```
+
+### Security & Production Decisions
+
+| Topic | Decision / Rule |
+| :--- | :--- |
+| **Pending signup in Redis** | Keeps `users` 100% verified; auto-expires abandoned signups via TTL. *(Alternative for low-friction SaaS: insert user with `email_verified = false`.)* |
+| **`confirm_password`** | UI-only typo check — never in API payload or DB. |
+| **Client-side hashing** | **Never hash passwords in the browser** (**pass-the-hash** vulnerability + blocks algorithm upgrades). Send raw password in `POST` JSON over HTTPS; hash only on backend. Never log `req.body`. |
+| **Password hashing** | **`bcrypt`** (cost `10–12`, **max 72 bytes** → enforce `.max(72)` in Zod; native C++ addon). *Interview note: OWASP ranks `argon2id` #1.* |
+| **OTP generation & storage** | `crypto.randomInt(100000, 1000000)` (never `Math.random()`). Store **SHA-256 hash**, compare with `crypto.timingSafeEqual`. |
+| **Brute-force & spam** | Separate Redis counter with atomic **`INCR`** (max 5 tries → delete OTP key; production adds Lua script for atomic check+delete) + 60s resend cooldown + hourly/IP limits + CAPTCHA in prod. |
+| **User enumeration** | `409` on Step 1 leaks registered emails (fine for v1 UX); high-security apps return generic `200` and privately email *"account exists"*. |
+| **JWT delivery** | Web: `httpOnly; Secure; SameSite=Lax` cookie (XSS-safe). Mobile: JSON body → OS keychain. |
+
+---
+
+## 8. REST API, Validation (Zod) & Security
+
+### API Path & Versioning
+
+| Prefix | Purpose |
+| :--- | :--- |
+| `/api/v1/auth/*` | Signup, login, logout, refresh, password reset |
+| `/api/v1/users/*` | Profile (`/me`), saved passengers |
+| `/internal/*` | Private service-to-service routes (blocked at `api-gateway`) |
+| `/health` | Unversioned infra probe at root |
+
+- Bump to `/api/v2/...` **only** for breaking changes (field renames/removals/type changes); additive optional fields stay in `v1`.
+- Interview alternatives to URL versioning: Header versioning (Stripe/GitHub) and Query param (`?v=2`).
+
+### Validation Layers (Where Does Each Check Go?)
+
+| Check Type | Zod (API layer) | Service (DB pre-check) | Postgres (DB layer) |
+| :--- | :--- | :--- | :--- |
+| **Shape / format** (`min`/`max`, email, `role`, `NOT NULL`) | ✅ Always | ❌ No | ✅ Always (free safety net) |
+| **`UNIQUE` / `FK` on direct write** (`INSERT`/`UPDATE`) | ❌ No | ❌ Skip `SELECT` | ✅ Catch `23505` / `23503` |
+| **`UNIQUE` before side effect** (OTP, SMS, payment) | ❌ No | ✅ Pre-check `SELECT` | ✅ Still catch `23505` on final write |
+
+### Zod v4 & TypeScript Notes
+
+- **3 meanings of "schema":** (1) Zod request schema (`src/schemas/`), (2) DB table schema (`migrations/*.sql`), (3) Postgres namespace (`public`).
+- Always chain **`.trim()` before `.min()`** so `"   "` fails `.min(1)`.
+- Use top-level **`z.email("msg")`** (`z.string().email()` is deprecated in Zod v4).
+- Pass custom messages as 1st arg on no-value validators (`z.email("msg")`), 2nd arg on value validators (`.min(8, "msg")`).
+- **`z.infer<typeof schema>`** derives a compile-time TS type from the runtime schema (single source of truth).
+- `tsconfig.json`: `"module": "nodenext"` → `.js` local imports; `"verbatimModuleSyntax": true` → `import { Pool, type PoolClient }`.
+
+---
+
+## 9. Gotchas & Quick Commands
+
+### Common Gotchas Hit in This Repo
+- **`nodemon` doesn't watch `.ts` files by default** → use **`tsx watch src/index.ts`** in `"dev"`.
+- **Passwords with `@` in `DB_CONNECTION_STR`** → URL-encode `@` as `%40` (or avoid `@` in local dev passwords).
+- **`.gitignore` ignores only untracked files** → previously committed `node_modules/` or `.env` stay tracked until `git rm -r --cached ...`. (`node_modules/.package-lock.json` is normal locally, never commit it.)
+- **SQL migration headers in `node-pg-migrate`** → must be singular **`-- Up Migration`** / **`-- Down Migration`** with `;` terminating every statement.
+- **Database Client extension** hides/collapses the `public` schema label when only one schema exists; tables appear under `user_service → Tables` after running migrations and refreshing.
+
+### Daily Commands Cheat Sheet
+
+```bash
+# From irctc-backend/
+docker compose up -d          # start / add new infra services without wiping existing ones
+docker compose ps             # check health status
+docker compose down           # stop containers (keeps postgres_data volume)
+docker volume ls              # inspect Docker volumes (irctc-backend_postgres_data)
+
+# Inspect Postgres directly
+docker exec -it irctc-postgres psql -U nilesh0627 -d user_service -c "\d users"
+
+# From user-service/
+npm run dev                   # starts server with tsx watch
+npm run migrate:up            # apply pending SQL migrations
+npm run migrate:down          # rollback latest SQL migration
+```

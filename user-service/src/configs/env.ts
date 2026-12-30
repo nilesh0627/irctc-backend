@@ -9,6 +9,9 @@ const config = {
   REDIS_URL: process.env.REDIS_URL,
   DB_CONNECTION_STR: process.env.DB_CONNECTION_STR,
   MAX_DB_POOL_SIZE: process.env.MAX_DB_POOL_SIZE || 10,
+  RESEND_API_KEY: process.env.RESEND_API_KEY,
+  EMAIL_FROM: process.env.EMAIL_FROM,
+  OTP_SECRET: process.env.OTP_SECRET,
 };
 
 export default config;

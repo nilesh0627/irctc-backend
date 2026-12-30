@@ -24,8 +24,16 @@ services:
     restart: unless-stopped
     ports:
       - "6379:6379"
+    command: >
+      redis-server
+      --requirepass irctc0627
+      --user nilesh0627 on ">irctc0627" "~*" "&*" "+@all"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          "REDISCLI_AUTH=irctc0627 redis-cli --user nilesh0627 ping | grep PONG",
+        ]
       interval: 5s
       timeout: 3s
       retries: 5

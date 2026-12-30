@@ -5,6 +5,7 @@ import cors from "cors";
 import config from "./configs/env.js";
 import { reqLogger } from "./middlewares/req.middleware.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
+import authRouter from "./routes/auth.route.js";
 
 const app = express();
 
@@ -31,6 +32,8 @@ app.get("/health", (req, res) => {
     service: config.SERVICE_NAME,
   });
 });
+
+app.use("/api/v1/auth", authRouter);
 
 app.use(errorMiddleware);
 
