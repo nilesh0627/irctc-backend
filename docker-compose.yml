@@ -18,6 +18,19 @@ services:
       retries: 5
     networks:
       - irctc-network
+  redis:
+    image: redis:7-alpine
+    container_name: irctc_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - irctc-network
 volumes:
   postgres_data:
 networks:
