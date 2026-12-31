@@ -10,9 +10,10 @@
 4. [PostgreSQL & Raw `pg` Guide](#4-postgresql--raw-pg-guide)
 5. [Migrations (`node-pg-migrate`) & CI/CD](#5-migrations-node-pg-migrate--cicd)
 6. [Docker & Local vs. Cloud Infra](#6-docker--local-vs-cloud-infra)
-7. [Auth & 2-Step OTP Signup Design](#7-auth--2-step-otp-signup-design)
-8. [REST API, Validation (Zod) & Security](#8-rest-api-validation-zod--security)
-9. [Gotchas & Quick Commands](#9-gotchas--quick-commands)
+7. [Redis Deep Dive (`ioredis`)](#7-redis-deep-dive-ioredis)
+8. [Auth, Cryptography & Email Delivery](#8-auth-cryptography--email-delivery)
+9. [REST API, Validation (Zod) & Security](#9-rest-api-validation-zod--security)
+10. [Gotchas & Quick Commands](#10-gotchas--quick-commands)
 
 ---
 
@@ -293,51 +294,147 @@ flowchart LR
 
 ---
 
-## 7. Auth & 2-Step OTP Signup Design
+## 7. Redis Deep Dive (`ioredis`)
+
+### Singletons & Shared Redis Cluster
+
+- **Module-level Singleton:** Node caches every module after its first `import` — `new Redis(...)`, `new Pool(...)`, `new Resend(...)`, and `logger` are created **once per Node process**. *(5 K8s replicas = 5 pools; never instantiate inside a controller/route.)*
+- **Shared Redis across microservices:** Use **key prefixes** (`user:*`, `inventory:*`) — **never** DB indexes `/1`, `/2` (Redis Cluster mode only supports DB `0`).
+- **Eviction policy matters at scale:** Split clusters by workload — caches want `allkeys-lru`, while OTPs/sessions/seat locks want **`noeviction`**.
+- **Redis ACLs (`docker-compose.yml`):** Official `redis:7` images (both Debian & Alpine) have no built-in `REDIS_USER`/`REDIS_PASSWORD` env vars; configure ACLs via `command:`:
+  - `--requirepass <admin_pass>` locks built-in `default` user.
+  - `--user <name> on ">pass" "~*" "&*" "+@all"` creates a user (`~user:*` restricts to `user:*` keys in prod!).
+  - Healthcheck must pass creds (`REDISCLI_AUTH=... redis-cli --user ... ping`) once auth is enabled.
+- **URI protocol schemes:** `redis://` / `rediss://` (TLS), `postgresql://` — wire protocol names, not Docker image/service names.
+
+### Key Namespacing (`<service>:<flow>:<purpose>:<id>`)
+
+| Pattern | Why Plain `user:<email>` Fails |
+| :--- | :--- |
+| `user:signup:otp:<email>` (`TTL 300s`) | Every feature (`reset`, `cooldown`, `profile`) would overwrite the same flat key |
+| `user:signup:cooldown:<email>` (`TTL 60s`) | Separate namespaces allow independent TTLs & collision-free coexistence |
+| `user:reset:otp:<email>` (`TTL 300s`) | Colons render as collapsible folder trees in Redis GUIs |
+| `user:profile:<email>` (`TTL 3600s`) | Enables least-privilege ACLs (`~user:*`) and safe `SCAN MATCH` |
+
+### Storing Objects in Redis: String+JSON vs. Hash vs. RedisJSON
+
+| Approach | Built into `redis:7-alpine`? | Atomic single-field update? | Best For |
+| :--- | :--- | :--- | :--- |
+| **String + `JSON.stringify`** (`SET`/`GET`) | ✅ Yes | ❌ No (read → parse → rewrite race) | Immutable blobs (train schedules, cached API responses) |
+| **Hash** (`HSET`/`HGET`/`HINCRBY`) | ✅ Yes | ✅ **Yes** (`HINCRBY key attempts 1`) | **Flat mutable objects — our OTP signup pick!** *(Returns all values as strings.)* |
+| **RedisJSON** (`JSON.SET`/`JSON.GET`) | ❌ No (Redis Stack / 8+) | ✅ Yes (sub-path updates) | Deeply nested JSON queried by path |
+
+### Atomic Multi-Command Writes (`multi().exec()`)
+
+```mermaid
+flowchart LR
+  Bad["hset() then await expire()"] --> Crash["Crash in between = immortal key (no TTL!)"]
+  Good["multi().hset().expire().exec()"] --> Atomic["1 round-trip, atomic: both run or neither"]
+```
+
+- **OTP Expiry:** Email OTP → **`300s` (5 min)**; SMS OTP → `120–300s`. Share one constant so Redis TTL and email text stay in sync.
+- **Prod note:** Never run `KEYS *` in prod (blocks Redis's single main thread); use `SCAN`.
+
+---
+
+## 8. Auth, Cryptography & Email Delivery
+
+### 1 Service → Multiple Transport Adapters
+
+```mermaid
+flowchart LR
+  HTTP["Express Controller (req/res + Zod)"] --> Svc["auth.service.ts (Pure business logic)"]
+  Kafka["Kafka Consumer (event schema -> DLQ)"] --> Svc
+  CLI["CLI / Seed Script (argv)"] --> Svc
+  Test["Unit Test (mock fixtures)"] --> Svc
+  Svc --> Repo["repositories/ (Postgres + Redis)"]
+  Svc --> Mail["utils/mailer.ts (Resend SDK)"]
+```
+
+- **Controller test:** Touches `req`, `res`, status codes, cookies, or headers? → **`controller`**. Feature rule regardless of HTTP? → **`service`**.
+- **Kafka consumers still validate** incoming payloads against a shared contract schema — routing malformed "poison pill" events to a **DLQ**.
+
+### 2-Step OTP Signup Flow
 
 ```mermaid
 sequenceDiagram
   participant C as Client (UI / Mobile)
   participant A as user-service API
-  participant R as Redis (TTL)
+  participant R as Redis Hash (TTL 300s)
   participant DB as PostgreSQL
-  participant N as Logger (Stage 4: Kafka)
+  participant E as Resend (HTTPS API)
 
   C->>A: POST /api/v1/auth/signup/request-otp (first_name, last_name?, email, password)
-  A->>A: Zod validate + normalize email
+  A->>A: Zod validate + normalize email (use result.data, never raw req.body!)
   A->>R: Check cooldown (user:signup:cooldown:email)
   A->>DB: SELECT id FROM users WHERE email = $1
   DB-->>A: Not found (409 if exists)
-  A->>A: crypto.randomInt OTP + bcrypt(password) + sha256(otp)
-  A->>R: Store pending signup (EX 300) + attempts=0 + cooldown (EX 60)
-  A->>N: Send/log OTP (never return in HTTP response)
+  A->>A: crypto.randomInt OTP + bcrypt(password) + HMAC-SHA256(otp)
+  A->>R: multi().hset(user:signup:otp:email, ...).expire(300).exec()
+  A->>E: sendOtpMail(email, rawOtp) — delete Redis key if this fails!
+  A->>R: SET user:signup:cooldown:email "1" EX 60
   A-->>C: 200 OK ("OTP sent")
 
   C->>A: POST /api/v1/auth/signup/verify-otp (email, otp)
   A->>A: Zod validate + normalize email
-  A->>R: Fetch pending record + atomic INCR attempts (max 5)
-  A->>A: crypto.timingSafeEqual(sha256(otp), storedOtpHash)
+  A->>R: Fetch hash + atomic HINCRBY attempts (max 5)
+  A->>A: crypto.timingSafeEqual(hmac(otp), storedOtpHash)
   A->>DB: INSERT INTO users ... RETURNING safe fields (catch 23505 -> 409)
-  A->>R: DELETE OTP & attempts keys (single-use)
+  A->>R: DELETE user:signup:otp:email (single-use)
   A-->>C: 201 Created + JWT (httpOnly cookie for web)
 ```
 
-### Security & Production Decisions
+### Hashing vs. Encryption & `bcrypt` vs. `HMAC-SHA256`
+
+- **Hashing ≠ Encryption:** Hashing is **one-way** (blender analogy — knowing the algorithm, salt, and rounds doesn't let you reverse it; attackers can only guess-and-check). Encryption (AES-256) is **two-way** (encrypt ↔ decrypt with a key).
+- **`bcrypt` hash anatomy:** `$2b$10$<22-char random salt><31-char hash>` — unique random salt is generated **per password** and embedded right in the stored string (same password twice = 2 completely different hashes; `bcrypt.compare` extracts the salt automatically).
+
+| | **Password (`bcrypt`)** | **6-digit OTP (`HMAC-SHA256`)** |
+| :--- | :--- | :--- |
+| **Lifespan** | Lives forever in Postgres | Dies in **5 min** in Redis |
+| **Speed / CPU** | **~100–300ms** (blocks libuv's 4 threads!) | **~0.01ms** (10,000× faster) |
+| **Protection** | Slowness + per-user salt defeats offline GPU cracking | `OTP_SECRET` + 5-min TTL + max 5 attempts |
+| **Verify** | `bcrypt.compare(plain, storedHash)` | Recompute HMAC + `crypto.timingSafeEqual` |
+
+**HMAC Leak Matrix (6-digit OTP has only 900k values):**
+
+| What leaks? | Can attacker recover OTP? |
+| :--- | :--- |
+| Only Redis (`otpHash`) | ❌ No (useless without `OTP_SECRET`) |
+| Only `OTP_SECRET` | ❌ No (nothing to compare against) |
+| **Both** Redis + `OTP_SECRET` | ✅ Yes (brute-forces 900k codes in <1s → keep secrets strictly out of Redis/Git!) |
+
+*(Bonus: bind OTP to email via `.update(`${email}:${otp}`)` so hashes can't be swapped between Redis keys.)*
+
+### Email Delivery: SMTP vs. HTTPS API / SDK
+
+```text
+Your Node app ──(1 HTTPS POST + API key)──► Resend / AWS SES ──(DNS MX lookup + SPF/DKIM + SMTP)──► User Inbox
+```
+
+| Provider | Free Tier | Notes |
+| :--- | :--- | :--- |
+| **Resend** *(our pick)* | **100/day** (3,000/mo) | Clean HTTPS SDK; returns `{ data, error }` (must check `if (error) throw`). With `onboarding@resend.dev`, can only send to your Resend signup email until a domain is verified. |
+| **Brevo** | **300/day** | SMTP or API; adds small Brevo branding on free tier |
+| **AWS SES** | Pay-as-you-go (pennies) | Enterprise/AWS production standard |
+| **SendGrid** | ❌ Free tier retired (Jul 2025) | Paid plans after short trial |
+| **Mailpit (Docker)** | Free local fake SMTP | Web inbox at `:8025` for testing fake addresses / E2E tests |
+
+*(SMTP with `nodemailer` still works in prod — HTTPS SDKs just avoid multi-step handshakes, blocked SMTP ports, and cryptic error codes.)*
+
+### Other Security & Production Decisions
 
 | Topic | Decision / Rule |
 | :--- | :--- |
 | **Pending signup in Redis** | Keeps `users` 100% verified; auto-expires abandoned signups via TTL. *(Alternative for low-friction SaaS: insert user with `email_verified = false`.)* |
 | **`confirm_password`** | UI-only typo check — never in API payload or DB. |
 | **Client-side hashing** | **Never hash passwords in the browser** (**pass-the-hash** vulnerability + blocks algorithm upgrades). Send raw password in `POST` JSON over HTTPS; hash only on backend. Never log `req.body`. |
-| **Password hashing** | **`bcrypt`** (cost `10–12`, **max 72 bytes** → enforce `.max(72)` in Zod; native C++ addon). *Interview note: OWASP ranks `argon2id` #1.* |
-| **OTP generation & storage** | `crypto.randomInt(100000, 1000000)` (never `Math.random()`). Store **SHA-256 hash**, compare with `crypto.timingSafeEqual`. |
-| **Brute-force & spam** | Separate Redis counter with atomic **`INCR`** (max 5 tries → delete OTP key; production adds Lua script for atomic check+delete) + 60s resend cooldown + hourly/IP limits + CAPTCHA in prod. |
 | **User enumeration** | `409` on Step 1 leaks registered emails (fine for v1 UX); high-security apps return generic `200` and privately email *"account exists"*. |
 | **JWT delivery** | Web: `httpOnly; Secure; SameSite=Lax` cookie (XSS-safe). Mobile: JSON body → OS keychain. |
 
 ---
 
-## 8. REST API, Validation (Zod) & Security
+## 9. REST API, Validation (Zod) & Security
 
 ### API Path & Versioning
 
@@ -370,14 +467,22 @@ sequenceDiagram
 
 ---
 
-## 9. Gotchas & Quick Commands
+## 10. Gotchas & Quick Commands
 
 ### Common Gotchas Hit in This Repo
 - **`nodemon` doesn't watch `.ts` files by default** → use **`tsx watch src/index.ts`** in `"dev"`.
-- **Passwords with `@` in `DB_CONNECTION_STR`** → URL-encode `@` as `%40` (or avoid `@` in local dev passwords).
-- **`.gitignore` ignores only untracked files** → previously committed `node_modules/` or `.env` stay tracked until `git rm -r --cached ...`. (`node_modules/.package-lock.json` is normal locally, never commit it.)
+- **Zod v4 email normalization order:** `z.email().trim().toLowerCase()` rejects leading/trailing spaces (`"  a@b.com  "`). Use **`z.string().trim().toLowerCase().pipe(z.email("..."))`**.
+- **Zod `safeParse()` error is a lazy getter** → `console.dir(result)` shows `[Getter/Setter]`; log `result.error.issues` directly.
+- **After `safeParse` succeeds, never read `req.body` again** — always use `result.data` (so transforms like `trim`/`toLowerCase` apply!).
+- **`uuid()` from `"zod"` is a validator schema, NOT a UUID generator** — use `crypto.randomUUID()` from `"node:crypto"` when you actually need a random UUID.
+- **Node REPL global `crypto` is Web Crypto API** (no `randomInt`/`createHmac`) → import `"node:crypto"` explicitly.
+- **`exactOptionalPropertyTypes`:** off in `tsconfig.json` for ergonomics (`strict: true` doesn't include it), but still pass `last_name: user.last_name ?? ""` to `redis.hset`.
+- **`bcrypt` silent 72-byte cap** → enforce `.max(72)` in Zod password rules.
+- **Special char regex:** `[^A-Za-z0-9]` (`^` **inside** `[ ]`), not `^A-Za-z0-9`.
+- **Passwords with `@` in connection URLs** → URL-encode `@` as `%40` (or avoid `@` locally).
+- **`.gitignore` ignores only untracked files** → previously committed `node_modules/` or `.env` stay tracked until `git rm -r --cached ...`. **Never commit `.env` or API keys** (even free ones); commit `.env.example` instead.
 - **SQL migration headers in `node-pg-migrate`** → must be singular **`-- Up Migration`** / **`-- Down Migration`** with `;` terminating every statement.
-- **Database Client extension** hides/collapses the `public` schema label when only one schema exists; tables appear under `user_service → Tables` after running migrations and refreshing.
+- **Database Client extension** hides/collapses `public` when only 1 schema exists; Redis lives under the separate **Service / NoSQL** sidebar view (right-click Activity Bar if hidden).
 
 ### Daily Commands Cheat Sheet
 
@@ -388,8 +493,9 @@ docker compose ps             # check health status
 docker compose down           # stop containers (keeps postgres_data volume)
 docker volume ls              # inspect Docker volumes (irctc-backend_postgres_data)
 
-# Inspect Postgres directly
+# Inspect Postgres & Redis directly
 docker exec -it irctc-postgres psql -U nilesh0627 -d user_service -c "\d users"
+docker exec -it irctc_redis redis-cli --user nilesh0627 -a <password>
 
 # From user-service/
 npm run dev                   # starts server with tsx watch

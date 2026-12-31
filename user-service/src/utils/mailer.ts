@@ -5,7 +5,12 @@ if (!config.RESEND_API_KEY) throw new Error("RESEND_API_KEY is not set");
 
 const resend = new Resend(config.RESEND_API_KEY);
 
-export const sendOtpMail = async (to: string, otp: string) => {
+type otpMailType = {
+  to: string;
+  otp: number;
+};
+
+export const sendOtpMail = async ({ to, otp }: otpMailType) => {
   const { error } = await resend.emails.send({
     from: config.EMAIL_FROM!,
     to,

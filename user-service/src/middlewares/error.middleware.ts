@@ -31,7 +31,14 @@ const errorMiddleware = (
   logger.error(error.message, {
     type: error.id,
     statusCode: error.statusCode,
-    cause: error?.cause,
+    cause:
+      error?.cause instanceof Error
+        ? {
+            name: error.cause.name,
+            message: error.cause.message,
+            stack: error.cause.stack,
+          }
+        : error.cause,
     stack: error.stack,
   });
 

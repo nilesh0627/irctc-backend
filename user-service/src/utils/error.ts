@@ -5,7 +5,8 @@ type idType =
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
-  | "INTERNAL_SERVER_ERROR";
+  | "INTERNAL_SERVER_ERROR"
+  | "TOO_MANY_REQUESTS";
 
 class AppError extends Error {
   public statusCode: codeType;
@@ -59,6 +60,12 @@ class InternalServerError extends AppError {
   }
 }
 
+class TooManyApiRequests extends AppError {
+  constructor(message: string, cause?: unknown) {
+    super(message, 429, "TOO_MANY_REQUESTS", cause);
+  }
+}
+
 export {
   AppError,
   BadRequestError,
@@ -67,4 +74,5 @@ export {
   NotFoundError,
   ConflictError,
   InternalServerError,
+  TooManyApiRequests,
 };

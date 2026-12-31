@@ -1,7 +1,6 @@
 import type { Request, Response } from "express";
 import { signupSchema } from "../schema/auth.schema.js";
-import { BadRequestError, ConflictError } from "../utils/error.js";
-import { findUserByEmail } from "../repositories/auth.repository.js";
+import { BadRequestError } from "../utils/error.js";
 import { requestSignupOtp } from "../services/auth.service.js";
 
 const requestOtp = async (req: Request, res: Response) => {
