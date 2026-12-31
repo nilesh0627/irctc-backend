@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-const signupSchema = z.object({
+// first signup
+const requestOtpSchema = z.object({
   first_name: z
     .string()
     .trim()
@@ -23,11 +24,19 @@ const signupSchema = z.object({
     ),
 });
 
-const resendOtpSchema = z.object({
-  email: z.string().trim().toLowerCase().pipe(z.email("Email is not valid")),
+// resend otp
+const resendOtpSchema = requestOtpSchema.pick({ email: true });
+
+// verify otp
+const verifyOtpSchema = resendOtpSchema.extend({
+  otp: z
+    .string()
+    .trim()
+    .length(6, "Otp length should be 6")
+    .regex(/^\d+$/, "OTP must contain digits only"),
 });
 
-type signupPayload = z.infer<typeof signupSchema>;
+type requestOtpPayload = z.infer<typeof requestOtpSchema>;
 
-export { signupSchema, resendOtpSchema };
-export type { signupPayload };
+export { requestOtpSchema, resendOtpSchema, verifyOtpSchema };
+export type { requestOtpPayload };

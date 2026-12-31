@@ -19,4 +19,14 @@ const getHashedOtp = (otp: string) => {
     .digest("hex");
 };
 
-export { getHashedPassword, getGeneratedOtp, getHashedOtp };
+const verifyOtpHash = (otp: string, storedHash: string): boolean => {
+  const incomingBuf = Buffer.from(getHashedOtp(otp), "hex");
+  const storedBuf = Buffer.from(storedHash, "hex");
+
+  // timingSafeEqual throws if lengths differ
+  if (incomingBuf.length !== storedBuf.length) return false;
+
+  return crypto.timingSafeEqual(incomingBuf, storedBuf);
+};
+
+export { getHashedPassword, getGeneratedOtp, getHashedOtp, verifyOtpHash };

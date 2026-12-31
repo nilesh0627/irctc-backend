@@ -11,10 +11,25 @@ export interface PendingSignup {
   attempts: number;
 }
 
+export interface FinalUser extends Omit<
+  PendingSignup,
+  "otp_hash" | "attempts" | "last_name"
+> {
+  last_name: string | null;
+}
+
 // Postgres
 const findUserByEmail = async (email: string) => {
   const res = await pool.query("SELECT id from users where email= $1", [email]);
   return res.rows[0] ?? null;
+};
+
+const createUser = async (user: FinalUser) => {
+  const res = await pool.query(
+    "INSERT into users (first_name, last_name, email, password_hash) VALUES ($1, $2, $3, $4) RETURNING id, first_name, last_name, email, role, created_at",
+    [user.first_name, user.last_name, user.email, user.password_hash],
+  );
+  return res.rows[0];
 };
 
 // Redis
@@ -28,17 +43,17 @@ const getSignupPayload = async (email: string) => {
   return user.email ? user : null;
 };
 
-const updateSignupPayload = async (
-  email: string,
-  field: keyof PendingSignup,
-  newValue: string,
-) => {
+const updateSignupPayload = async (email: string, obj: Object) => {
   const key = `user:signup:otp:${email}`;
   await redis
     .multi()
-    .hset(key, { [field]: newValue, attempts: 0 })
-    .expire(key, OTP_TTL_SECONDS)
+    .hset(key, { ...obj })
     .exec();
+};
+
+const deleteSignupPayload = async (email: string) => {
+  const key = `user:signup:otp:${email}`;
+  return await redis.del(key);
 };
 
 const setSignupCooldown = async (email: string) => {
@@ -57,4 +72,6 @@ export {
   getSignupCooldownTtl,
   getSignupPayload,
   updateSignupPayload,
+  createUser,
+  deleteSignupPayload,
 };

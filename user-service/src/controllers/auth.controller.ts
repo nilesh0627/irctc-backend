@@ -1,11 +1,20 @@
 import type { Request, Response } from "express";
-import { resendOtpSchema, signupSchema } from "../schema/auth.schema.js";
+import {
+  resendOtpSchema,
+  requestOtpSchema,
+  verifyOtpSchema,
+} from "../schema/auth.schema.js";
 import { BadRequestError } from "../utils/error.js";
-import { requestSignupOtp, resendSignupOtp } from "../services/auth.service.js";
+import {
+  requestSignupOtp,
+  resendSignupOtp,
+  verifySignupOtp,
+} from "../services/auth.service.js";
+import { email } from "zod";
 
 const requestOtp = async (req: Request, res: Response) => {
   // validate request payload
-  const result = signupSchema.safeParse(req.body);
+  const result = requestOtpSchema.safeParse(req.body);
   if (!result.success) {
     throw new BadRequestError(
       result.error.issues[0]?.message ?? "Invalid input",
@@ -34,4 +43,19 @@ const resendOtp = async (req: Request, res: Response) => {
   });
 };
 
-export { requestOtp, resendOtp };
+const verifyOtp = async (req: Request, res: Response) => {
+  const result = verifyOtpSchema.safeParse(req.body);
+  if (!result.success) {
+    throw new BadRequestError(
+      result.error.issues[0]?.message ?? "Invalid input",
+    );
+  }
+  await verifySignupOtp(result.data.email, result.data.otp);
+
+  res.status(200).json({
+    status: "success",
+    message: "OTP verified successfully",
+  });
+};
+
+export { requestOtp, resendOtp, verifyOtp };
