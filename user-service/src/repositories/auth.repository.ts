@@ -22,6 +22,24 @@ const setSignupPayload = async (user: PendingSignup) => {
   await redis.multi().hset(key, user).expire(key, 300).exec();
 };
 
+const getSignupPayload = async (email: string) => {
+  const user = await redis.hgetall(`user:signup:otp:${email}`);
+  return user.email ? user : null;
+};
+
+const updateSignupPayload = async (
+  email: string,
+  field: keyof PendingSignup,
+  newValue: string,
+) => {
+  const key = `user:signup:otp:${email}`;
+  await redis
+    .multi()
+    .hset(key, { [field]: newValue, attempts: 0 })
+    .expire(key, 300)
+    .exec();
+};
+
 const setSignupCooldown = async (email: string) => {
   const key = `user:signup:cooldown:${email}`;
   await redis.set(key, "1", "EX", 60, "NX"); // "OK" if set, null if already active
@@ -36,4 +54,6 @@ export {
   setSignupPayload,
   setSignupCooldown,
   getSignupCooldownTtl,
+  getSignupPayload,
+  updateSignupPayload,
 };

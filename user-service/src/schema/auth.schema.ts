@@ -20,7 +20,11 @@ const signupSchema = z.object({
     .regex(/[^A-Za-z0-9]/, "Password must contain at least special character"),
 });
 
+const resendOtpSchema = z.object({
+  email: z.string().trim().toLowerCase().pipe(z.email("Email is not valid")),
+});
+
 type signupPayload = z.infer<typeof signupSchema>;
 
-export { signupSchema };
+export { signupSchema, resendOtpSchema };
 export type { signupPayload };

@@ -24,7 +24,7 @@
 | Stage | Scope | Status |
 | :--- | :--- | :--- |
 | **Stage 0 — Foundation** | Express 5, TS, Winston logger, `AppError` + error middleware, Docker (`postgres` + `redis`), `pg` pool + startup check, `node-pg-migrate`, `users` table | ✅ Done |
-| **Stage 1 — Identity Core** | `signup/request-otp`, `signup/verify-otp` (JWT + cookie), `login`, `authMiddleware`, `GET /me` | 🚧 In Progress |
+| **Stage 1 — Identity Core** | `request-otp` ✅, `resend-otp` ✅ · Next: `verify-otp` (JWT + refresh token), `login`, `authMiddleware`, `GET /me` | 🚧 In Progress |
 | **Stage 2 — User Features** | `GET/PATCH /users/me`, `saved_passengers` CRUD | ⏳ Planned |
 | **Stage 3 — Auth Hardening** | Refresh token rotation, logout/revocation, Redis rate limiting, password reset | ⏳ Planned |
 | **Stage 4 — Integration** | Kafka events (`user.registered`, `auth.otp_requested`), containerize `user-service`, `api-gateway` | ⏳ Planned |
@@ -333,6 +333,12 @@ flowchart LR
 ```
 
 - **OTP Expiry:** Email OTP → **`300s` (5 min)**; SMS OTP → `120–300s`. Share one constant so Redis TTL and email text stay in sync.
+- **`SET key val EX 60 NX`:** Atomic cooldown/lock (`"OK"` if set, `null` if already exists; no `multi()` needed for `SET`).
+- **`HGETALL` gotcha:** Returns **`{}`** (truthy!) when missing/expired, and all values are **strings** — check a required field (`user.email ? user : null`). Calling `redis.get()` on a Hash throws `WRONGTYPE`.
+- **Cooldown vs. Attempts vs. Gateway Rate Limiting:**
+  - `user:signup:cooldown:<email>` (`60s` separate key) protects `request-otp` / `resend-otp` from email bombing & survives `otp` wipe after 5 wrong guesses (~5% extra RAM: ~100 bytes × 60s vs ~400 bytes × 300s).
+  - `attempts` field inside `user:signup:otp:<email>` (atomic `HINCRBY`, max 5) protects **`verify-otp`** from brute-forcing the 6-digit code.
+  - `api-gateway` rate limiting generalizes cooldown (`1 req/60s`) to `N req/window` per IP/user: Fixed Window (`INCR`+`EXPIRE`, 2× boundary burst), Sliding Window (`ZADD` / weighted), or **Token Bucket** (AWS/Stripe favorite).
 - **Prod note:** Never run `KEYS *` in prod (blocks Redis's single main thread); use `SCAN`.
 
 ---
@@ -483,6 +489,9 @@ Your Node app ──(1 HTTPS POST + API key)──► Resend / AWS SES ──(DN
 - **`.gitignore` ignores only untracked files** → previously committed `node_modules/` or `.env` stay tracked until `git rm -r --cached ...`. **Never commit `.env` or API keys** (even free ones); commit `.env.example` instead.
 - **SQL migration headers in `node-pg-migrate`** → must be singular **`-- Up Migration`** / **`-- Down Migration`** with `;` terminating every statement.
 - **Database Client extension** hides/collapses `public` when only 1 schema exists; Redis lives under the separate **Service / NoSQL** sidebar view (right-click Activity Bar if hidden).
+- **Winston `cause: {}` logging bug:** JS `Error` properties (`message`, `stack`, `name`) are non-enumerable, so `json()` logs raw `Error` objects as `{}`. Explicitly serialize `{ name, message, stack }` when `cause instanceof Error`.
+- **Never fire-and-forget external calls** (`sendOtpMail` without `await`): unhandled rejections crash Node 15+, lie to users with `200`, and lose work on restarts. Always `await` direct calls (or `await` pushing to a durable queue like BullMQ/SQS/Kafka).
+- **`EADDRINUSE` / debugger terminal:** Stop the normal `npm run dev` before starting `npm run dev` inside VS Code's JavaScript Debug Terminal (`lsof -i :3000` checks which PID owns the port).
 
 ### Daily Commands Cheat Sheet
 
