@@ -17,7 +17,10 @@ const signupSchema = z.object({
     .min(5, "Password must be at least 5 characters")
     .max(72, "Password must be at most 72 characters")
     .regex(/[A-Z]/, "Password must contain at least 1 upper case letter")
-    .regex(/[^A-Za-z0-9]/, "Password must contain at least special character"),
+    .regex(
+      /[^A-Za-z0-9]/,
+      "Password must contain at least one special character",
+    ),
 });
 
 const resendOtpSchema = z.object({

@@ -1,9 +1,10 @@
 import bcrypt from "bcrypt";
 import crypto from "node:crypto";
 import config from "../configs/env.js";
+import { BCRYPT_SALT_ROUNDS } from "../configs/constants.js";
 
 const getHashedPassword = async (password: string) => {
-  const passwordHash = await bcrypt.hash(password, 10);
+  const passwordHash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
   return passwordHash;
 };
 

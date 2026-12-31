@@ -1,3 +1,4 @@
+import { OTP_COOLDOWN_SECONDS, OTP_TTL_SECONDS } from "../configs/constants.js";
 import { pool } from "../configs/db.js";
 import redis from "../configs/redis.js";
 
@@ -19,7 +20,7 @@ const findUserByEmail = async (email: string) => {
 // Redis
 const setSignupPayload = async (user: PendingSignup) => {
   const key = `user:signup:otp:${user.email}`;
-  await redis.multi().hset(key, user).expire(key, 300).exec();
+  await redis.multi().hset(key, user).expire(key, OTP_TTL_SECONDS).exec();
 };
 
 const getSignupPayload = async (email: string) => {
@@ -36,13 +37,13 @@ const updateSignupPayload = async (
   await redis
     .multi()
     .hset(key, { [field]: newValue, attempts: 0 })
-    .expire(key, 300)
+    .expire(key, OTP_TTL_SECONDS)
     .exec();
 };
 
 const setSignupCooldown = async (email: string) => {
   const key = `user:signup:cooldown:${email}`;
-  await redis.set(key, "1", "EX", 60, "NX"); // "OK" if set, null if already active
+  await redis.set(key, "1", "EX", OTP_COOLDOWN_SECONDS, "NX"); // "OK" if set, null if already active
 };
 
 const getSignupCooldownTtl = async (email: string) => {
