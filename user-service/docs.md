@@ -24,7 +24,7 @@
 | Stage | Scope | Status |
 | :--- | :--- | :--- |
 | **Stage 0 — Foundation** | Express 5, TS, Winston logger, `AppError` + error middleware, Docker (`postgres` + `redis`), `pg` pool + startup check, `node-pg-migrate`, `users` table | ✅ Done |
-| **Stage 1 — Identity Core** | `request-otp` ✅, `resend-otp` ✅ · Next: `verify-otp` (JWT + refresh token), `login`, `authMiddleware`, `GET /me` | 🚧 In Progress |
+| **Stage 1 — Identity Core** | `request-otp` ✅, `resend-otp` ✅, `verify-otp` ✅ · Next: `login`, Access+Refresh tokens (`refresh_tokens`), `authMiddleware`, `GET /me` | 🚧 In Progress |
 | **Stage 2 — User Features** | `GET/PATCH /users/me`, `saved_passengers` CRUD | ⏳ Planned |
 | **Stage 3 — Auth Hardening** | Refresh token rotation, logout/revocation, Redis rate limiting, password reset | ⏳ Planned |
 | **Stage 4 — Integration** | Kafka events (`user.registered`, `auth.otp_requested`), containerize `user-service`, `api-gateway` | ⏳ Planned |
@@ -199,6 +199,88 @@ flowchart TD
 | **External API / email / Kafka** | **Never** call inside a DB transaction (holds locks while waiting) |
 | **Consistent multi-`SELECT` read** | `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` |
 
+### Concurrency & Race Conditions Cheat Sheet (Node.js + Postgres + Redis)
+
+> **Concurrency ≠ Parallelism:** One Node.js process runs JS on **1 CPU core**, yet requests *still* race because every `await` yields the event loop and fires parallel queries across different `pg` pool connections! Never fix races with in-memory JS locks (they break across multiple replicas/containers).
+
+| Scenario | Production Solution |
+| :--- | :--- |
+| **Duplicate row creation** (same email, PNR) | DB **`UNIQUE` constraint** + catch **`23505` → `409`** *(not `500`!)* |
+| **Counter increment** (`attempts`, rate limit) | Atomic Redis **`HINCRBY` / `INCR`** or SQL `count = count + 1` *(avoid read→add→write Lost Update!)* |
+| **Single-row state claim** (1 seat, 1 coupon) | Conditional `UPDATE ... WHERE id=$1 AND status='AVAILABLE' RETURNING *` (check `rowCount`) |
+| **Multi-row check-then-write** (booking + seats) | Transaction + **`SELECT ... FOR UPDATE`** (pessimistic) or **`version`** column (optimistic) |
+| **Duplicate payments / webhooks** | **Idempotency Key** (`UNIQUE` DB column or Redis `SET NX`) |
+
+#### How Postgres Enforces `UNIQUE` Across Multiple CPU Cores
+
+*(Naming: **Node.js app process** = your Express server; **Postgres worker process** = the OS process Postgres itself forks for each open TCP connection — Postgres docs call it a "backend process", NOT your Node app!)*
+
+Even when 2 **Postgres worker processes** (handling Connection #1 and Connection #2) run on **2 different CPU cores** on the **Postgres server**, both share **1 RAM pool on the Postgres server (Shared Buffers)** and collide on the same **Unique B-Tree Index leaf page**:
+
+```mermaid
+sequenceDiagram
+  participant A as PG Core 1 (PG Worker A - Conn 1, TXN 101)
+  participant L as PG Shared Buffers (B-Tree Leaf Page Latch)
+  participant B as PG Core 2 (PG Worker B - Conn 2, TXN 102)
+
+  A->>L: Atomic CPU CAS lock (wins!)
+  B->>L: Waits microseconds for latch
+  A->>L: Inserts "a@b.com" (TXN 101) & releases latch
+  B->>L: Acquires latch, sees "a@b.com" (TXN 101 in-progress)
+  Note over B: Sleeps until TXN 101 finishes (does NOT guess!)
+  A-->>B: TXN 101 COMMITs
+  B-->>B: Throws 23505 unique_violation (if ROLLBACK, B inserts!)
+```
+
+- Hardware **atomic instructions (compare-and-swap / `CAS`)** guarantee only **1 CPU core** on the Postgres server can acquire the leaf page latch at the exact same nanosecond.
+- Your **Node.js app** never touches Shared Buffers — it only sends SQL over TCP and receives either the row or `23505`.
+- Different emails still insert in **parallel** on multiple Postgres cores — Postgres never locks the whole table for a `UNIQUE` check.
+
+#### Why `await` Races Even on 1 CPU Core (Per-Request Scope vs. Shared Scope)
+
+- Every HTTP request invokes `controller → service` as a **fresh function call** with its own paused **execution context / closure** (`req`, `res`, `pendingUser` live per request — separate snapshots, so 20 requests at `await getSignupPayload()` all hold stale `attempts: "0"` and overwrite Redis with `1`).
+- **Rule:** *Every `await` breaks atomicity.* Always push read-modify-write counters to atomic ops (`HINCRBY`, `INCR`, SQL `count = count + 1`).
+- **Reserve-First Pattern (check-then-act trap):** Even with `HINCRBY`, checking stale `pendingUser.attempts >= 5` *before* calling `HINCRBY` still lets a parallel burst of 50 requests all pass the check and test all 50 OTPs! Always **increment/reserve FIRST** (`const attempts = await hincrby(...)`), check the **atomic returned number** (`if (attempts > MAX_OTP_ATTEMPTS)` → `429`), **then** run `verifyOtpHash`. *(Same pattern for seats, wallets, coupons, and API rate limiters!)*
+- **`HINCRBY` + `DEL` Zombie-Key Race (caught live!):** If Request A calls `DEL` on `attempts > 5` while Request B (which already passed `HGETALL`) hasn't called `HINCRBY` yet, Redis sees the key is gone and **`HINCRBY` recreates `{ attempts: "1" }` with NO TTL** — returning `1` and letting Request B sneak past the cap!
+  - **Fix (simple):** Don't `DEL` on `attempts > 5` — leave the key at `6, 7, 8...` until the `300s` TTL expires (no zombie key, no reset to `1`, consistent `429`!).
+  - **Fix (gold standard — Lua `EVAL`):** Check `EXISTS` + `HINCRBY` atomically inside one Redis Lua script (`if redis.call("EXISTS", KEYS[1]) == 0 then return -1 end; return redis.call("HINCRBY", KEYS[1], "attempts", 1)`). Closes even the TTL-expiry boundary!
+- **Module-level ≠ per-request:** Variables *outside* a function (`pool`, `redis`, `logger`) are **shared across ALL requests** — great for singletons, catastrophic for request data (use **`AsyncLocalStorage`** if you ever need request-scoped context like `requestId` — think React Context for Node.js).
+
+#### How to Reproduce & Verify Race Conditions Locally
+
+- **Quick check (built-in Node.js `fetch` + `Promise.all`):** Fire 19 wrong OTPs + 1 valid OTP simultaneously against `POST /api/v1/auth/signup/verify-otp`.
+  - **Before fix (check stale → verify → `hincrby`):** Valid OTP can slip through and create the user (`200`).
+  - **After fix (`hincrby` → check `> 5` → verify):** Strictly 5 get `400`, remaining 15 (including valid OTP) get `429` + key wiped.
+- **Scale/booking tests later:** Use **`k6`** (industry-standard load & concurrency testing tool) for `booking-service` double-booking tests (`100` concurrent VUs competing for 1 seat).
+
+#### Node.js Execution Model: What Actually Uses Multiple Cores?
+
+| Operation (IRCTC Example) | Runs On | Uses libuv Thread Pool? |
+| :--- | :--- | :--- |
+| **JS code** (Express, Zod, `createHmac`, JSON) | 1 Event Loop (main thread, 1 core) | No |
+| **Network I/O** (`pg` queries, Redis, Resend HTTPS) | OS Kernel async sockets (`epoll` / `kqueue`) | **No** *(0 threads blocked)* |
+| **Heavy / blocking native work** (`bcrypt`, `fs`, `zlib`, `dns.lookup`) | **libuv Thread Pool** (default `4` threads, multi-core) | **Yes** |
+| **SQL query execution** (up to `max: 10` pool conns) | Postgres backend **OS processes** (multi-core) | N/A (inside Postgres) |
+
+| Browser JS Concept | Node.js Equivalent |
+| :--- | :--- |
+| **Web APIs** (`fetch`, timers) | **OS Kernel** (`epoll`/`kqueue` for TCP: `pg`, Redis, HTTP) + **libuv pool** (`bcrypt`, `fs`, `zlib`, `dns.lookup`) |
+| **DOM `onClick` handler** | **Express route handler** (`route → controller → service`) — never reboots the app |
+| **Microtask queue** (`.then` / post-`await`) | **Microtask queue** (`process.nextTick` → Promise continuations) |
+| **1 user clicking** | **Thousands of users** sharing `pool`, `redis`, DB & module scope |
+
+> **Scale rule:** `pool max: 10` is **per Node instance** (protects Postgres RAM/CPU — 1 OS process per conn, NOT per query). `5 replicas × 10 = 50` Postgres connections (default `max_connections = 100`) — shrink per-pod `max` or put **PgBouncer** in front at scale. To spread JS across 4+ cores, run multiple Node containers/replicas behind a load balancer.
+
+```mermaid
+flowchart LR
+  R["100 Concurrent\nHTTP Requests"] --> EL["Event Loop (1 core)\nJS, Zod, Express"]
+  EL -. "bcrypt / fs / dns.lookup" .-> LU["libuv Pool (4 threads)\nparallel on free cores"]
+  EL --> Q["pg.Pool Queue (Node RAM)\nReq 11..100 wait here\n(timeout: 5s)"]
+  Q -->|"when conn frees"| C["10 TCP Connections\n(OS epoll/kqueue)"]
+  C <--> BP["Postgres: 10 Backend\nOS Processes (1/conn)"]
+  BP --> PC["OS Scheduler -> 2-4 DB Cores\n(time-sliced, NOT 10 cores needed)"]
+```
+
 ### Query Safety & `users` Table Design
 
 - Always use parameterized queries (`$1, $2, ...`) — **never** string interpolation (prevents SQL injection).
@@ -335,6 +417,9 @@ flowchart LR
 - **OTP Expiry:** Email OTP → **`300s` (5 min)**; SMS OTP → `120–300s`. Share one constant so Redis TTL and email text stay in sync.
 - **`SET key val EX 60 NX`:** Atomic cooldown/lock (`"OK"` if set, `null` if already exists; no `multi()` needed for `SET`).
 - **`HGETALL` gotcha:** Returns **`{}`** (truthy!) when missing/expired, and all values are **strings** — check a required field (`user.email ? user : null`). Calling `redis.get()` on a Hash throws `WRONGTYPE`.
+- **TTL behavior:** **`HSET` / `HINCRBY` preserve** existing TTL; **`SET`** wipes TTL unless `EX` or `KEEPTTL` is passed.
+- **Deleting:** **`redis.del(key)`** deletes the whole key; **`redis.hdel(key, "field")`** deletes specific field(s) inside a Hash (calling `hdel(key)` alone throws wrong-arg error).
+- **No `null` in Redis Hash:** Store optional `last_name` as `""` in Redis, then convert **`user.last_name || null`** (`||`, NOT `??`!) when inserting into Postgres so SQL gets real `NULL`.
 - **Cooldown vs. Attempts vs. Gateway Rate Limiting:**
   - `user:signup:cooldown:<email>` (`60s` separate key) protects `request-otp` / `resend-otp` from email bombing & survives `otp` wipe after 5 wrong guesses (~5% extra RAM: ~100 bytes × 60s vs ~400 bytes × 300s).
   - `attempts` field inside `user:signup:otp:<email>` (atomic `HINCRBY`, max 5) protects **`verify-otp`** from brute-forcing the 6-digit code.
@@ -491,6 +576,8 @@ Your Node app ──(1 HTTPS POST + API key)──► Resend / AWS SES ──(DN
 - **Database Client extension** hides/collapses `public` when only 1 schema exists; Redis lives under the separate **Service / NoSQL** sidebar view (right-click Activity Bar if hidden).
 - **Winston `cause: {}` logging bug:** JS `Error` properties (`message`, `stack`, `name`) are non-enumerable, so `json()` logs raw `Error` objects as `{}`. Explicitly serialize `{ name, message, stack }` when `cause instanceof Error`.
 - **Never fire-and-forget external calls** (`sendOtpMail` without `await`): unhandled rejections crash Node 15+, lie to users with `200`, and lose work on restarts. Always `await` direct calls (or `await` pushing to a durable queue like BullMQ/SQS/Kafka).
+- **`.env` vs `constants.ts`:** `.env` = secrets + env-specific values (`PORT`, `DB_CONNECTION_STR`, `REDIS_URL`, `RESEND_API_KEY`, `OTP_SECRET`). `constants.ts` = business rules same across all envs (`MAX_OTP_ATTEMPTS = 5`, `OTP_TTL_SECONDS = 300`, `OTP_COOLDOWN_SECONDS = 60`, `BCRYPT_SALT_ROUNDS = 10`).
+- **TypeScript tips hit here:** `z.pick()` + `.extend()` (not `.partial()`!) to reuse Zod schemas; `Omit<T, "a" | "b">` for derived DTOs; `as unknown as T` beats `as any` at untyped boundaries; `z.string().length(6).regex(/^\d+$/)` (not `z.number()`) preserves leading zeros in OTPs.
 - **`EADDRINUSE` / debugger terminal:** Stop the normal `npm run dev` before starting `npm run dev` inside VS Code's JavaScript Debug Terminal (`lsof -i :3000` checks which PID owns the port).
 
 ### Daily Commands Cheat Sheet

@@ -4,6 +4,7 @@ import {
   findUserByEmail,
   getSignupCooldownTtl,
   getSignupPayload,
+  increaseSignupAttempts,
   setSignupCooldown,
   setSignupPayload,
   updateSignupPayload,
@@ -72,7 +73,6 @@ const resendSignupOtp = async (email: string) => {
   const OTP = getGeneratedOtp();
   await updateSignupPayload(pendingUser.email, {
     otp_hash: getHashedOtp(String(OTP)),
-    attempts: 0,
   });
   await sendOtpMail({ to: pendingUser.email, otp: OTP });
   await setSignupCooldown(pendingUser.email);
@@ -87,18 +87,15 @@ const verifySignupOtp = async (email: string, otp: string) => {
       "Signup session expired or not found. Please sign up again.",
     );
   }
-  if (Number(pendingUser.attempts) > MAX_OTP_ATTEMPTS) {
-    await deleteSignupPayload(email);
+  const attempts = await increaseSignupAttempts(email);
+  if (attempts > MAX_OTP_ATTEMPTS) {
     throw new TooManyApiRequests("Too many failed attempts. Please try again");
   }
   const isValidOtp = verifyOtpHash(otp, pendingUser.otp_hash!);
   if (!isValidOtp) {
-    await updateSignupPayload(pendingUser.email, {
-      attempts: Number(pendingUser.attempts!) + 1,
-    });
     throw new BadRequestError("Incorrect OTP. Please try again");
   }
-  const { attempts, otp_hash, ...userToSave } = pendingUser;
+  const { curr_attempts, otp_hash, ...userToSave } = pendingUser;
   await createUser({
     ...userToSave,
     last_name: userToSave.last_name ?? null,

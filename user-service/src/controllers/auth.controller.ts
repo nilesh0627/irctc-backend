@@ -10,7 +10,6 @@ import {
   resendSignupOtp,
   verifySignupOtp,
 } from "../services/auth.service.js";
-import { email } from "zod";
 
 const requestOtp = async (req: Request, res: Response) => {
   // validate request payload

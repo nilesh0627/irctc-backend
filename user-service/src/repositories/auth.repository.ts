@@ -1,6 +1,7 @@
 import { OTP_COOLDOWN_SECONDS, OTP_TTL_SECONDS } from "../configs/constants.js";
 import { pool } from "../configs/db.js";
 import redis from "../configs/redis.js";
+import { ConflictError } from "../utils/error.js";
 
 export interface PendingSignup {
   first_name: string;
@@ -25,11 +26,23 @@ const findUserByEmail = async (email: string) => {
 };
 
 const createUser = async (user: FinalUser) => {
-  const res = await pool.query(
-    "INSERT into users (first_name, last_name, email, password_hash) VALUES ($1, $2, $3, $4) RETURNING id, first_name, last_name, email, role, created_at",
-    [user.first_name, user.last_name, user.email, user.password_hash],
-  );
-  return res.rows[0];
+  try {
+    const res = await pool.query(
+      "INSERT into users (first_name, last_name, email, password_hash) VALUES ($1, $2, $3, $4) RETURNING id, first_name, last_name, email, role, created_at",
+      [user.first_name, user.last_name, user.email, user.password_hash],
+    );
+    return res.rows[0];
+  } catch (err: unknown) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      err.code === "23505" // SQLSTATE : 23505, edge case handling in case of 2 verify otp requests happen at same time
+    ) {
+      throw new ConflictError("User already exists");
+    }
+    throw err;
+  }
 };
 
 // Redis
@@ -65,6 +78,11 @@ const getSignupCooldownTtl = async (email: string) => {
   const key = `user:signup:cooldown:${email}`;
   return redis.ttl(key);
 };
+
+const increaseSignupAttempts = async (email: string) => {
+  const key = `user:signup:otp:${email}`;
+  return await redis.hincrby(key, "attempts", 1);
+};
 export {
   findUserByEmail,
   setSignupPayload,
@@ -74,4 +92,5 @@ export {
   updateSignupPayload,
   createUser,
   deleteSignupPayload,
+  increaseSignupAttempts,
 };
